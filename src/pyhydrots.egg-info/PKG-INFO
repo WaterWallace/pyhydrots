@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: pyhydrots
+Version: 0.1.0
+Summary: Hydrographic time series tools
+Author: Stephen Wallace
+Requires-Python: >=3.12
+Description-Content-Type: text/markdown
+Requires-Dist: numpy
+Requires-Dist: pandas
+Requires-Dist: scipy
+Requires-Dist: EMD-Signal
+Provides-Extra: io
+Requires-Dist: deltalake; extra == "io"

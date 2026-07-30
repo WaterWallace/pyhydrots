@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyhydrots"
+version = "0.1.0"
+description = "Hydrographic time series tools"
+readme = "README.md"
+requires-python = ">=3.12"
+
+authors = [
+    { name = "Stephen Wallace" }
+]
+
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "EMD-Signal"
+]
+
+[project.optional-dependencies]
+io = [
+    "deltalake",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,10 @@
+README.md
+pyproject.toml
+src/pyhydrots/__init__.py
+src/pyhydrots/io.py
+src/pyhydrots/timeseries.py
+src/pyhydrots.egg-info/PKG-INFO
+src/pyhydrots.egg-info/SOURCES.txt
+src/pyhydrots.egg-info/dependency_links.txt
+src/pyhydrots.egg-info/requires.txt
+src/pyhydrots.egg-info/top_level.txt
