@@ -3,15 +3,74 @@ import pandas as pd
 from scipy.signal import welch
 from scipy.integrate import cumulative_trapezoid
 from scipy.interpolate import interp1d, InterpolatedUnivariateSpline
-from PyEMD import CEEMDAN as ceemdan
+from PyEMD import CEEMDAN
 
-def change_interval(timestamp,
-                   value,
-                   quality=None,
-                   avghours=1,
-                   offset=0,
-                   option="inst"):
+def change_interval(
+    timestamp,
+    value,
+    quality=None,
+    avghours=1,
+    offset=0,
+    option="inst",
+):
+    """
+    Change the interval of a time series using trapezoidal integration.
 
+    The function converts an irregular or high-frequency time series to a
+    coarser interval by integrating the input values and calculating mean
+    values over the specified period.
+
+    Parameters
+    ----------
+    timestamp : array-like
+        Observation timestamps. Values must be convertible to
+        ``pandas.DatetimeIndex``.
+
+    value : array-like
+        Observation values corresponding to each timestamp.
+
+    quality : array-like, optional
+        Quality codes corresponding to each observation. Currently not used.
+
+    avghours : int, default=1
+        Output interval in hours.
+
+    offset : int, default=0
+        Offset of the output interval in minutes from the interval boundary.
+
+        For example, an offset of 30 with ``avghours=1`` produces intervals
+        centred on hh:30 rather than hh:00.
+
+    option : {"inst", "fmean", "tmean"}, default="inst"
+        Type of interval value to calculate.
+
+        - ``"inst"`` : instantaneous value at the centre of each interval.
+        - ``"fmean"`` : forward mean over each interval.
+        - ``"tmean"`` : trailing mean over each interval.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Time series at the requested interval with the following columns:
+
+        - ``intervalts`` : interval timestamp.
+        - ``value`` : calculated interval value.
+        - ``dt`` : interval type specified by ``option``.
+
+    Notes
+    -----
+    Mean values are calculated using trapezoidal integration and linear
+    interpolation of the cumulative integral.
+
+    Examples
+    --------
+    >>> result = change_interval(
+    ...     timestamp=df["timestamp"],
+    ...     value=df["level"],
+    ...     avghours=24,
+    ...     option="fmean"
+    ... )
+    """
     timestamp = pd.to_datetime(timestamp)
 
     if option == "inst":
@@ -82,8 +141,61 @@ def change_interval(timestamp,
     return result.dropna()
 
 
-# ccinterp_filter
 def ccinterp_filter(ts, value, hours: int):
+    """
+    Apply Continuous Curve Interpolation (CCI) filtering to a time series.
+
+    The function generates multiple offset daily mean series, interpolates
+    each series using spline-based accumulation and differentiation, then
+    combines the results to produce a smoothed time series.
+
+    Parameters
+    ----------
+    ts : array-like
+        Observation timestamps. Values must be convertible to
+        ``pandas.DatetimeIndex``.
+
+    value : array-like
+        Observation values corresponding to each timestamp.
+
+    hours : int
+        Number of hourly offsets to use when constructing the ensemble of
+        interpolated series. Larger values generally produce a smoother
+        result but require additional computation.
+
+    Returns
+    -------
+    pandas.DataFrame
+        DataFrame containing:
+
+        - ``timestamp`` : interpolated hourly timestamps.
+        - ``value_0`` ... ``value_n`` : interpolated series for each offset.
+        - ``mean`` : mean value across all interpolated series.
+        - ``std`` : standard deviation across all interpolated series.
+
+    Notes
+    -----
+    The method:
+
+    1. Calculates 24-hour forward means at multiple hourly offsets.
+    2. Converts each offset series to a cumulative volume curve.
+    3. Fits a spline to the cumulative curve.
+    4. Differentiates the spline to generate an hourly time series.
+    5. Combines all interpolated series into an ensemble estimate.
+
+    The resulting mean provides a smoothed representation of the original
+    signal, while the standard deviation provides an indication of
+    uncertainty arising from interval placement.
+
+    Examples
+    --------
+    >>> result = ccinterp_filter(
+    ...     ts=df["timestamp"],
+    ...     value=df["flow"],
+    ...     hours=24
+    ... )
+    >>> result[["timestamp", "mean"]].head()
+    """
 
     hourly_interp_list = []
     for i in range(0,hours):
@@ -144,8 +256,89 @@ def ccinterp_filter(ts, value, hours: int):
     return(hourly_merged)
 
 
-def ceemdan_filter(ts, signal, cutoff=(16,40)): 
+def ceemdan_filter(ts, signal, cutoff=(16, 40)):
+    """
+    Decompose a regularly sampled time series using CEEMDAN and group
+    intrinsic mode functions (IMFs) by characteristic period.
 
+    The input signal is decomposed using Complete Ensemble Empirical Mode
+    Decomposition with Adaptive Noise (CEEMDAN). The dominant period of
+    each IMF is estimated from its power spectrum and IMFs are grouped
+    into short-period, intermediate-period and long-period components.
+
+    Parameters
+    ----------
+    ts : array-like
+        Observation timestamps. Timestamps must be evenly spaced and
+        convertible to ``pandas.DatetimeIndex``.
+
+    signal : pandas.Series or array-like
+        Input time series to decompose.
+
+    cutoff : tuple of float, default=(16, 40)
+        Period thresholds, in hours, used to classify IMFs.
+
+        ``(low_cut, high_cut)``
+
+        - Periods <= ``low_cut`` are assigned to ``d1``.
+        - Periods > ``low_cut`` and <= ``high_cut`` are assigned to ``d2``.
+        - Periods > ``high_cut`` are assigned to ``event``.
+
+        The first value must be less than the second value.
+
+    Returns
+    -------
+    tuple
+        A tuple containing:
+
+        ``decomp`` : pandas.DataFrame
+            Reconstructed signal components containing:
+
+            - ``timestamp``
+            - ``d1`` : short-period component
+            - ``d2`` : intermediate-period component
+            - ``event`` : long-period component
+
+        ``spectra`` : pandas.DataFrame
+            Spectral characteristics of each IMF with columns:
+
+            - ``IMF``
+            - ``PeakFreq_cph`` (cycles per hour)
+            - ``PeakPeriod_hr``
+            - ``PeakPeriod_day``
+
+        ``imfs`` : numpy.ndarray
+            Intrinsic mode functions returned by CEEMDAN.
+
+    Raises
+    ------
+    ValueError
+        If:
+
+        - ``cutoff`` does not contain exactly two values.
+        - ``cutoff[0]`` is greater than or equal to ``cutoff[1]``.
+        - Fewer than 90 timestamps are supplied.
+        - Input timestamps are not evenly spaced.
+
+    Notes
+    -----
+    The dominant period of each IMF is estimated using Welch's power
+    spectral density method. IMFs are then grouped based on their
+    dominant period relative to the specified cutoff values.
+
+    A fixed CEEMDAN noise seed is used to provide reproducible results.
+
+    Examples
+    --------
+    >>> imfs, spectra, decomp = ceemdan_filter(
+    ...     ts=df["timestamp"],
+    ...     signal=df["water_level"],
+    ...     cutoff=(16, 40)
+    ... )
+
+    >>> spectra
+    >>> decomp[["timestamp", "event"]]
+    """
     if len(cutoff) != 2:
         raise ValueError("cutoff must be a tuple of length 2")
 
@@ -170,15 +363,9 @@ def ceemdan_filter(ts, signal, cutoff=(16,40)):
     signal = signal.to_numpy()
     imfs = ceemdan.ceemdan(signal)
 
-    from scipy.signal import welch
-    import numpy as np
-    import pandas as pd
+    fs = 1 / ( dt_seconds[0] / 3600 )  # samples per hour
 
     results = []
-
-    dt_hours = dt[0] / 3600
-    fs = 1 / dt_hours  # samples per hour
-
     for i, imf in enumerate(imfs):
         freq, psd = welch(imf, fs=fs, nperseg=min(1024, len(imf)))
 
@@ -208,5 +395,4 @@ def ceemdan_filter(ts, signal, cutoff=(16,40)):
 
     decomp = pd.DataFrame({"timestamp": t, "d1": d1_sum, "d2": d2_sum, "event": event_sum})
 
-    return imfs, spectra, decomp
-
+    return decomp, spectra, imfs
