@@ -5,3 +5,4 @@ EMD-Signal
 
 [io]
 deltalake
+pyarrow
