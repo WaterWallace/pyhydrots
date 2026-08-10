@@ -1,17 +1,177 @@
 import numpy as np
 import pandas as pd
 
-def spike_detect_rt():
-    print("spike detection")
+def detect_duplicates(ts, value_col="value", max_dupes=3, prec=1e-4):
+    """
+    Equivalent to removeTSDuplicates(..., output=1)
 
-def drift_detect_rt():
-    print("drift detection")
+    Flags all rows belonging to a repeated-value run of length >= max_dupes.
+    """
 
-def dupe_detect_rt():
-    print("drift detection")
+    values = ts[value_col].to_numpy()
 
-def anom_rt():
-    print("drift detection")
+    n = len(values)
+    duplicate_flag = np.zeros(n, dtype=bool)
+
+    start = 0
+
+    while start < n:
+
+        end = start + 1
+
+        while (
+            end < n
+            and abs(values[end] - values[start]) < prec
+        ):
+            end += 1
+
+        run_length = end - start
+
+        if run_length >= max_dupes:
+            duplicate_flag[start:end] = True
+
+        start = end
+
+    return pd.Series(duplicate_flag, index=ts.index)
+
+
+def ewma_spike_detection(
+    ts,
+    value_col="value",
+    timestamp_col="observation_ts",
+    halflife_mins=120,
+    z_threshold=(0.001, 3),
+    sd_floor=0.01,
+):
+    """
+    Batch version of spike_detect_rt().
+    Produces identical recursive behaviour to the R implementation.
+    """
+
+    ts = ts.sort_values(timestamp_col).copy()
+
+    values = ts[value_col].to_numpy(dtype=float)
+    times = pd.to_datetime(ts[timestamp_col])
+
+    n = len(ts)
+
+    mean = np.zeros(n)
+    var = np.zeros(n)
+    dev = np.zeros(n)
+    z_score = np.zeros(n)
+    spike = np.zeros(n, dtype=bool)
+
+    # initialise exactly like R
+
+    mean[0] = values[0]
+
+    dev[0] = abs(values[0] * 0.1)
+
+    var[0] = dev[0] ** 2
+
+    z_score[0] = 0
+    spike[0] = False
+
+    prev_time = times.iloc[0]
+    prev_mean = mean[0]
+    prev_var = var[0]
+    prev_dev = dev[0]
+
+    for i in range(1, n):
+
+        dt = (
+            times.iloc[i] - prev_time
+        ).total_seconds() / 60.0
+
+        alpha = 1 - np.exp(-dt / halflife_mins)
+
+        running_mean = (
+            (1 - alpha) * prev_mean
+            + alpha * values[i]
+        )
+
+        this_dev = abs(values[i] - running_mean)
+
+        this_var = (
+            (1 - alpha) * prev_var
+            + alpha * (0.9 * prev_dev + 0.1 * this_dev) ** 2
+        )
+
+        this_z = (
+            this_dev
+            / max(np.sqrt(this_var), sd_floor)
+        )
+
+        is_spike = (
+            this_z > z_threshold[1]
+            or this_z < z_threshold[0]
+        )
+
+        weight = 0.1 if is_spike else 1.0
+
+        running_mean = (
+            (1 - weight) * prev_mean
+            + weight * running_mean
+        )
+
+        this_var = (
+            (1 - weight) * prev_var
+            + weight * this_var
+        )
+
+        mean[i] = running_mean
+        var[i] = this_var
+        dev[i] = this_dev
+        z_score[i] = this_z
+        spike[i] = is_spike
+
+        prev_time = times.iloc[i]
+        prev_mean = running_mean
+        prev_var = this_var
+        prev_dev = this_dev
+
+    ts["local_running_mean"] = mean
+    ts["local_running_var"] = var
+    ts["local_dev"] = dev
+    ts["local_z_score"] = z_score
+    ts["local_is_spike"] = spike
+
+    return ts
+
+
+def ts_anom_rt(
+    ts,
+    value_col="value",
+    timestamp_col="observation_ts",
+    max_dupes=3,
+    prec=1e-4,
+    halflife_mins=120,
+    z_threshold=(0.001, 3),
+    sd_floor=0.01,
+):
+    """
+    Wrapper matching the Spark-style dataframe workflow.
+    """
+
+    ts = ts.sort_values(timestamp_col).copy()
+
+    ts["local_is_duplicate"] = detect_duplicates(
+        ts,
+        value_col=value_col,
+        max_dupes=max_dupes,
+        prec=prec,
+    )
+
+    ts = ewma_spike_detection(
+        ts,
+        value_col=value_col,
+        timestamp_col=timestamp_col,
+        halflife_mins=halflife_mins,
+        z_threshold=z_threshold,
+        sd_floor=sd_floor,
+    )
+
+    return ts
 
 
 def ts_anom_old(
@@ -20,6 +180,7 @@ def ts_anom_old(
     flatline_min_points=4,
     median_threshold_pct=0.2,
     std_dev_multiplier=3.0,
+    check_overwrite=False
 ):
     """
     Replicates the Spark QA logic.
@@ -79,6 +240,7 @@ def ts_anom_old(
         .apply(rolling_stats)
     )
 
+
     # Thresholds
     ts["threshold_median_pct"] = (
         ts["rolling_median"] * median_threshold_pct
@@ -102,56 +264,61 @@ def ts_anom_old(
     )
 
     # Spike detection
-    ts["is_spike"] = (
+    ts["local_is_spike"] = (
         (ts["value"] > ts["upper_limit"])
         | (ts["value"] < ts["lower_limit"])
     )
 
+
+    #    print(ts.head())
+
+
     # Flatline detection
     rolling_min = (
-        ts.groupby(
-            ["station_id", "dim_parameter_sk"]
-        )["value"]
+        #ts.groupby(
+        #    ["station_id", "dim_parameter_sk"]
+        #)["value"]
+        ts["value"]
         .rolling(flatline_min_points)
         .min()
-        .reset_index(level=[0, 1], drop=True)
+        #.reset_index(level=[0, 1], drop=True)
     )
 
     rolling_max = (
-        ts.groupby(
-            ["station_id", "dim_parameter_sk"]
-        )["value"]
+        #ts.groupby(
+        #    ["station_id", "dim_parameter_sk"]
+        #)["value"]
+        ts["value"]
         .rolling(flatline_min_points)
         .max()
-        .reset_index(level=[0, 1], drop=True)
+        #.reset_index(level=[0, 1], drop=True)
     )
 
-    ts["is_flatline"] = rolling_min.eq(rolling_max)
+    ts["local_is_flatline"] = rolling_min.eq(rolling_max)
 
     # Default = good quality
     ts["quality_checked"] = 1020
 
+    #df['OVERWRITE'].fillna(True)
+    overwrite = ts['OVERWRITE'].fillna(True).replace({'TRUE': True, 'FALSE': False}).astype(bool)
+    #overwrite = ts["OVERWRITE"].astype("boolean").fillna(False)
+
+    if ~check_overwrite:
+        overwrite = True
+
     # Preserve existing quality when overwrite disabled
-    mask = ~ts["OVERWRITE"]
+    mask = ~overwrite
     ts.loc[mask, "quality_checked"] = ts.loc[mask, "quality"]
 
     # First-match-wins logic (same as Spark when chain)
-
-    mask = (
-        ts["OVERWRITE"]
-        & ts["is_spike"]
-    )
+    mask = overwrite & ts["is_spike"]
     ts.loc[mask, "quality_checked"] = 2030
 
-    mask = (
-        ts["OVERWRITE"]
-        & ~ts["is_spike"]
-        & ts["is_flatline"]
-    )
+    mask = overwrite & ~ts["is_spike"] & ts["is_flatline"]
     ts.loc[mask, "quality_checked"] = 3214
 
     mask = (
-        ts["OVERWRITE"]
+        overwrite
         & ~ts["is_spike"]
         & ~ts["is_flatline"]
         & ts["abs360"].notna()
@@ -160,7 +327,7 @@ def ts_anom_old(
     ts.loc[mask, "quality_checked"] = 3062
 
     mask = (
-        ts["OVERWRITE"]
+        overwrite
         & ~ts["is_spike"]
         & ~ts["is_flatline"]
         & ts["sqi"].notna()
@@ -169,7 +336,7 @@ def ts_anom_old(
     ts.loc[mask, "quality_checked"] = 3061
 
     mask = (
-        ts["OVERWRITE"]
+        overwrite
         & ~ts["is_spike"]
         & ~ts["is_flatline"]
         & (ts["value"] < ts["range_from"])
@@ -177,7 +344,7 @@ def ts_anom_old(
     ts.loc[mask, "quality_checked"] = 2011
 
     mask = (
-        ts["OVERWRITE"]
+        overwrite
         & ~ts["is_spike"]
         & ~ts["is_flatline"]
         & (ts["value"] > ts["range_to"])

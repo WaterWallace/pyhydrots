@@ -87,3 +87,41 @@ def parquet_platform_read(uri):
     return(df)
 
 
+def get_plot_data(dt, station_id, eio_name, start_time=None):
+    """
+    Retrieve a filtered subset of observations from a Delta table.
+
+    Parameters
+    ----------
+    dt : deltalake.DeltaTable
+        Source Delta table from data mart.
+    station_id : str
+        Station identifier.
+    eio_name : str
+        Observation parameter name.
+    start_time : pandas.Timestamp or str, optional
+        Return observations after this timestamp. Defaults to the Unix epoch.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Filtered observations sorted by ``observation_ts``.
+    """
+    if start_time is None:
+        start_time = pd.Timestamp("1970-01-01 00:00:00", tz="UTC")
+    elif not isinstance(start_time, pd.Timestamp):
+        start_time = pd.Timestamp(start_time, tz="UTC")
+
+    df = dt.to_pandas(
+        filters=[
+            ("station_id", "=", station_id),
+            ("eio_name", "=", eio_name),
+            ("observation_ts", ">", start_time),
+        ]
+    )
+
+    if "observation_ts" in df.columns:
+        df["observation_ts"] = pd.to_datetime(df["observation_ts"], utc=True)
+
+    df = df.sort_values("observation_ts")
+    return df
