@@ -74,7 +74,7 @@ def dt_platform_read(uri):
 def parquet_platform_read(uri):
     
     credential = AzureCliCredential()
-    params = pd.read_parquet(
+    df = pd.read_parquet(
         uri,
         storage_options={
             "credential": credential,
@@ -84,6 +84,6 @@ def parquet_platform_read(uri):
     #schema = dt.schema()
     #print(schema)
     
-    return(dt)
+    return(df)
 
 
