@@ -23,7 +23,7 @@ dependencies = [
 [project.optional-dependencies]
 io = [
     "deltalake",
-    "pyarrow",
+    "pyarrow"
 ]
 
 [tool.setuptools]

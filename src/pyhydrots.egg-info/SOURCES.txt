@@ -2,6 +2,7 @@ LICENSE
 README.md
 pyproject.toml
 src/pyhydrots/__init__.py
+src/pyhydrots/anom.py
 src/pyhydrots/io.py
 src/pyhydrots/timeseries.py
 src/pyhydrots.egg-info/PKG-INFO

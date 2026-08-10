@@ -2,8 +2,9 @@ import numpy as np
 import pandas as pd
 from scipy.signal import welch
 from scipy.integrate import cumulative_trapezoid
-from scipy.interpolate import interp1d, InterpolatedUnivariateSpline
+from scipy.interpolate import make_interp_spline as spline
 from PyEMD import CEEMDAN
+import numpy as np
 
 def change_interval(
     timestamp,
@@ -86,25 +87,12 @@ def change_interval(
     t_secs = timestamp.astype("int64") / 1e6
     x = t_secs + xoffset
 
-    # cumulative trapezoidal integral
-    accum = np.concatenate([
-        [0],
-        cumulative_trapezoid(value, x)
-    ])
-
-    # interpolation lookup
-    f_interval_accum = interp1d(
-        x,
-        accum,
-        bounds_error=False,
-        fill_value=np.nan
-    )
-
     freq = f"{avghours}h"
 
     start_time = timestamp.min().floor(freq)
     end_time = timestamp.max().ceil(freq)
 
+    # build new timestamps, at <freq> interval
     raw_newts = pd.date_range(
         start=start_time + pd.Timedelta(minutes=offset),
         end=end_time,
@@ -113,12 +101,19 @@ def change_interval(
 
     # avoid extrapolating outside the measured time range
     newts = raw_newts[(raw_newts >= timestamp.min()) & (raw_newts <= timestamp.max())]
-
-    newts_num = newts.astype("int64") / 1e6# + xoffset
-
+    newts_num = newts.astype("int64") / 1e6 # as numeric
     deltaT = np.diff(newts_num)
 
-    accum_at_bins = f_interval_accum(newts_num)
+    # cumulative trapezoidal integral
+    accum = np.concatenate([
+        [0],
+        cumulative_trapezoid(value, x)
+    ])
+
+    # interpolation lookup
+    #f_interval_accum = spline(x,accum,k=1) # this linearly extrapolates
+    #accum_at_bins = f_interval_accum(newts_num)
+    accum_at_bins = np.interp(newts_num, x, accum, left=np.nan, right=np.nan) # this returns nan outside bounds..
 
     MeanValue = np.append(
         np.round(np.diff(accum_at_bins) / deltaT, 3),
@@ -224,8 +219,8 @@ def ccinterp_filter(ts, value, hours: int):
                             end,
                             3600)
 
-        # spline interpolation
-        f = InterpolatedUnivariateSpline(x, accum, k=5)
+        # quintic spline interpolation
+        f = spline(x, accum, k=5)
         hourly_interp = f.derivative()(hourlyint)
 
         data = {
@@ -330,7 +325,7 @@ def ceemdan_filter(ts, signal, cutoff=(16, 40)):
 
     Examples
     --------
-    >>> imfs, spectra, decomp = ceemdan_filter(
+    >>> decomp, spectra, imfs = ceemdan_filter(
     ...     ts=df["timestamp"],
     ...     signal=df["water_level"],
     ...     cutoff=(16, 40)
