@@ -153,7 +153,7 @@ def ts_anom_rt(
     Wrapper matching the Spark-style dataframe workflow.
     """
 
-    ts = ts.sort_values(timestamp_col).copy()
+    ts = ts.dropna(subset=['value']).sort_values(timestamp_col).copy()
 
     ts["local_is_duplicate"] = detect_duplicates(
         ts,
@@ -176,9 +176,9 @@ def ts_anom_rt(
 
 def ts_anom_old(
     ts,
-    window_hours=24,
+    window_hours=6,
     flatline_min_points=4,
-    median_threshold_pct=0.2,
+    median_threshold_pct=0.1,
     std_dev_multiplier=3.0,
     check_overwrite=False
 ):
@@ -198,16 +198,15 @@ def ts_anom_old(
         range_to
     """
 
-    ts = ts.copy()
-
+    ts = ts.dropna(subset=['value']).sort_values("observation_ts").copy()
     ts["observation_ts"] = pd.to_datetime(ts["observation_ts"])
+    ts = ts.sort_values("observation_ts").reset_index(drop=True)
 
-    def rolling_stats(group):
+    def rolling_stats(frame, window_hours):
+        frame = frame.sort_values("observation_ts").copy()
 
-        group = group.sort_values("observation_ts").copy()
-
-        timestamps = group["observation_ts"]
-        values = group["value"]
+        timestamps = frame["observation_ts"]
+        values = frame["value"]
 
         rolling_median = []
         rolling_std_dev = []
@@ -215,53 +214,33 @@ def ts_anom_old(
         window = pd.Timedelta(hours=window_hours)
 
         for current_ts in timestamps:
-
             mask = (
                 (timestamps >= current_ts - window)
                 & (timestamps <= current_ts + window)
             )
-
             window_values = values[mask]
 
             rolling_median.append(window_values.median())
             rolling_std_dev.append(window_values.std())
 
-        group["rolling_median"] = rolling_median
-        group["rolling_std_dev"] = rolling_std_dev
+        frame["rolling_median"] = rolling_median
+        frame["rolling_std_dev"] = rolling_std_dev
 
-        return group
+        return frame
 
-    # Spark rangeBetween equivalent
-    ts = (
-        ts.groupby(
-            ["station_id", "dim_parameter_sk"],
-            group_keys=False,
-        )
-        .apply(rolling_stats)
-    )
-
+    # Apply rolling statistics to the full time series directly, without grouping.
+    ts = rolling_stats(ts, window_hours)
 
     # Thresholds
-    ts["threshold_median_pct"] = (
-        ts["rolling_median"] * median_threshold_pct
-    )
-
-    ts["threshold_std_dev"] = (
-        ts["rolling_std_dev"] * std_dev_multiplier
-    )
-
+    ts["threshold_median_pct"] = ts["rolling_median"] * median_threshold_pct
+    ts["threshold_std_dev"] = ts["rolling_std_dev"] * std_dev_multiplier
     ts["threshold_used"] = np.maximum(
         ts["threshold_median_pct"],
         ts["threshold_std_dev"],
     )
 
-    ts["upper_limit"] = (
-        ts["rolling_median"] + ts["threshold_used"]
-    )
-
-    ts["lower_limit"] = (
-        ts["rolling_median"] - ts["threshold_used"]
-    )
+    ts["upper_limit"] = ts["rolling_median"] + ts["threshold_used"]
+    ts["lower_limit"] = ts["rolling_median"] - ts["threshold_used"]
 
     # Spike detection
     ts["local_is_spike"] = (
@@ -269,58 +248,40 @@ def ts_anom_old(
         | (ts["value"] < ts["lower_limit"])
     )
 
-
-    #    print(ts.head())
-
-
     # Flatline detection
-    rolling_min = (
-        #ts.groupby(
-        #    ["station_id", "dim_parameter_sk"]
-        #)["value"]
-        ts["value"]
-        .rolling(flatline_min_points)
-        .min()
-        #.reset_index(level=[0, 1], drop=True)
-    )
-
-    rolling_max = (
-        #ts.groupby(
-        #    ["station_id", "dim_parameter_sk"]
-        #)["value"]
-        ts["value"]
-        .rolling(flatline_min_points)
-        .max()
-        #.reset_index(level=[0, 1], drop=True)
-    )
-
+    rolling_min = ts["value"].rolling(flatline_min_points).min()
+    rolling_max = ts["value"].rolling(flatline_min_points).max()
     ts["local_is_flatline"] = rolling_min.eq(rolling_max)
 
     # Default = good quality
     ts["quality_checked"] = 1020
 
-    #df['OVERWRITE'].fillna(True)
-    overwrite = ts['OVERWRITE'].fillna(True).replace({'TRUE': True, 'FALSE': False}).astype(bool)
-    #overwrite = ts["OVERWRITE"].astype("boolean").fillna(False)
-
-    if ~check_overwrite:
-        overwrite = True
+    if check_overwrite:
+        overwrite = (
+            ts["OVERWRITE"]
+            .fillna(True)
+            .replace({"TRUE": True, "FALSE": False, True: True, False: False})
+            .astype(bool)
+        )
+    else:
+        return ts
 
     # Preserve existing quality when overwrite disabled
     mask = ~overwrite
     ts.loc[mask, "quality_checked"] = ts.loc[mask, "quality"]
 
     # First-match-wins logic (same as Spark when chain)
-    mask = overwrite & ts["is_spike"]
+    mask = overwrite & ts["local_is_spike"]
     ts.loc[mask, "quality_checked"] = 2030
 
-    mask = overwrite & ~ts["is_spike"] & ts["is_flatline"]
+    mask = overwrite & ~ts["local_is_spike"] & ts["local_is_flatline"]
     ts.loc[mask, "quality_checked"] = 3214
+
 
     mask = (
         overwrite
-        & ~ts["is_spike"]
-        & ~ts["is_flatline"]
+        & ~ts["local_is_spike"]
+        & ~ts["local_is_flatline"]
         & ts["abs360"].notna()
         & (ts["abs360"] > 0.8)
     )
@@ -328,8 +289,8 @@ def ts_anom_old(
 
     mask = (
         overwrite
-        & ~ts["is_spike"]
-        & ~ts["is_flatline"]
+        & ~ts["local_is_spike"]
+        & ~ts["local_is_flatline"]
         & ts["sqi"].notna()
         & (ts["sqi"] < 0.8)
     )
@@ -337,16 +298,168 @@ def ts_anom_old(
 
     mask = (
         overwrite
-        & ~ts["is_spike"]
-        & ~ts["is_flatline"]
+        & ~ts["local_is_spike"]
+        & ~ts["local_is_flatline"]
         & (ts["value"] < ts["range_from"])
     )
     ts.loc[mask, "quality_checked"] = 2011
 
     mask = (
         overwrite
-        & ~ts["is_spike"]
-        & ~ts["is_flatline"]
+        & ~ts["local_is_spike"]
+        & ~ts["local_is_flatline"]
+        & (ts["value"] > ts["range_to"])
+    )
+    ts.loc[mask, "quality_checked"] = 2012
+
+    return ts
+
+def ts_anom_fixed_point_window(
+    ts,
+    window_hours=6,
+    flatline_min_points=4,
+    median_threshold_pct=0.1,
+    std_dev_multiplier=3.0,
+    check_overwrite=False
+):
+    """
+    Replicates the Spark QA logic.
+
+    Required columns:
+        station_id
+        dim_parameter_sk
+        observation_ts
+        value
+        quality
+        OVERWRITE
+        abs360
+        sqi
+        range_from
+        range_to
+    """
+
+    ts = ts.dropna(subset=['value']).sort_values("observation_ts").copy()
+    ts["observation_ts"] = pd.to_datetime(ts["observation_ts"])
+    ts = ts.sort_values("observation_ts").reset_index(drop=True)
+
+    def rolling_stats(frame, window_hours):
+        frame = frame.sort_values("observation_ts").copy()
+
+        # Calculate median timestep in hours
+        time_diff = (
+            frame["observation_ts"]
+            .diff()
+            .dt.total_seconds()
+            .div(3600)
+        )
+
+        interval = max(
+            1,
+            int(round(window_hours / time_diff.median()))
+        )
+
+        values = frame["value"]
+
+        frame["rolling_median"] = (
+            values.rolling(
+                window=interval,
+                center=True,
+                min_periods=1
+            )
+            .median()
+        )
+
+        frame["rolling_std_dev"] = (
+            values.rolling(
+                window=interval,
+                center=True,
+                min_periods=1
+            )
+            .std()
+        )
+
+        return frame
+
+    # Apply rolling statistics to the full time series directly, without grouping.
+    ts = rolling_stats(ts, window_hours)
+
+    # Thresholds
+    ts["threshold_median_pct"] = ts["rolling_median"] * median_threshold_pct
+    ts["threshold_std_dev"] = ts["rolling_std_dev"] * std_dev_multiplier
+    ts["threshold_used"] = np.maximum(
+        ts["threshold_median_pct"],
+        ts["threshold_std_dev"],
+    )
+
+    ts["upper_limit"] = ts["rolling_median"] + ts["threshold_used"]
+    ts["lower_limit"] = ts["rolling_median"] - ts["threshold_used"]
+
+    # Spike detection
+    ts["local_is_spike"] = (
+        (ts["value"] > ts["upper_limit"])
+        | (ts["value"] < ts["lower_limit"])
+    )
+
+    # Flatline detection
+    rolling_min = ts["value"].rolling(flatline_min_points).min()
+    rolling_max = ts["value"].rolling(flatline_min_points).max()
+    ts["local_is_flatline"] = rolling_min.eq(rolling_max)
+
+    # Default = good quality
+    ts["quality_checked"] = 1020
+
+    if check_overwrite:
+        overwrite = (
+            ts["OVERWRITE"]
+            .fillna(True)
+            .replace({"TRUE": True, "FALSE": False, True: True, False: False})
+            .astype(bool)
+        )
+    else:
+        return ts
+
+    # Preserve existing quality when overwrite disabled
+    mask = ~overwrite
+    ts.loc[mask, "quality_checked"] = ts.loc[mask, "quality"]
+
+    # First-match-wins logic (same as Spark when chain)
+    mask = overwrite & ts["local_is_spike"]
+    ts.loc[mask, "quality_checked"] = 2030
+
+    mask = overwrite & ~ts["local_is_spike"] & ts["local_is_flatline"]
+    ts.loc[mask, "quality_checked"] = 3214
+
+
+    mask = (
+        overwrite
+        & ~ts["local_is_spike"]
+        & ~ts["local_is_flatline"]
+        & ts["abs360"].notna()
+        & (ts["abs360"] > 0.8)
+    )
+    ts.loc[mask, "quality_checked"] = 3062
+
+    mask = (
+        overwrite
+        & ~ts["local_is_spike"]
+        & ~ts["local_is_flatline"]
+        & ts["sqi"].notna()
+        & (ts["sqi"] < 0.8)
+    )
+    ts.loc[mask, "quality_checked"] = 3061
+
+    mask = (
+        overwrite
+        & ~ts["local_is_spike"]
+        & ~ts["local_is_flatline"]
+        & (ts["value"] < ts["range_from"])
+    )
+    ts.loc[mask, "quality_checked"] = 2011
+
+    mask = (
+        overwrite
+        & ~ts["local_is_spike"]
+        & ~ts["local_is_flatline"]
         & (ts["value"] > ts["range_to"])
     )
     ts.loc[mask, "quality_checked"] = 2012

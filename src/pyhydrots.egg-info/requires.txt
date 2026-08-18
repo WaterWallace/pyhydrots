@@ -4,5 +4,6 @@ scipy
 EMD-Signal
 
 [io]
+azure
 deltalake
 pyarrow

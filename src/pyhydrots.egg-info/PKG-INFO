@@ -11,6 +11,7 @@ Requires-Dist: pandas
 Requires-Dist: scipy
 Requires-Dist: EMD-Signal
 Provides-Extra: io
+Requires-Dist: azure; extra == "io"
 Requires-Dist: deltalake; extra == "io"
 Requires-Dist: pyarrow; extra == "io"
 Dynamic: license-file

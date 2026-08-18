@@ -1,6 +1,8 @@
 from deltalake import DeltaTable
 from azure.identity import AzureCliCredential
 import pandas as pd
+from datetime import datetime, timezone
+import requests
 
 def build_uri(file_system, storage_account, env, path):
     """
@@ -125,3 +127,47 @@ def get_plot_data(dt, station_id, eio_name, start_time=None):
 
     df = df.sort_values("observation_ts")
     return df
+
+def eio_hist(key, node_id, start_time=None, end_time=datetime.now(timezone.utc)):
+    
+    if start_time == None:
+        start_time = datetime.now(timezone.utc) - pd.Timedelta(days=30)
+    
+    # if date time is a string "yyyy-mm-dd hh:mm:ss"
+    # parse time string to datetime object
+    if not isinstance(start_time, datetime):
+        start_time = datetime.fromisoformat(start_time) 
+    if not isinstance(end_time, datetime):
+        end_time = datetime.fromisoformat(end_time)
+
+    # convert to utc time and change format to eio
+    start_time = start_time.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    end_time = end_time.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    url = "https://api.eagle.io/api/v1/historic/?params="+node_id+"(renderFormat:0.000)"+"&startTime="+start_time+"&endTime="+end_time+"&qualityExcluded=NONE"
+    headers = {'X-Api-Key':key, 'Content-Type':"application/json"}
+
+    print(url)
+
+    r = requests.get(url=url, headers=headers)
+    r.raise_for_status()
+    x = r.json()
+
+    df = pd.DataFrame(x['data'])
+    # Check if the DataFrame is empty
+    if df.empty:
+        return None  # or return an empty DataFrame
+    normalized_data = pd.json_normalize(df['f'])
+
+    # Replacing the 'f' column in the original DataFrame with the normalized data
+    df.drop(columns='f', inplace=True)  # Drop the existing 'f' column
+    df = pd.concat([df, normalized_data], axis=1)  # Concatenate the normalized data
+
+    #extract the name of the column from the J
+    df['parameter'] = x['header']['columns']['0']['name']
+    # Renaming the column '0.v' to a new name, e.g., 'new_column_name'
+    df = df.rename(columns={'0.v': "value", '0.q': "quality", '0.a': "annotation"})
+    # Convert the 'ts' column to datetime with milliseconds
+    df['ts'] = pd.to_datetime(df['ts'], format='%Y-%m-%dT%H:%M:%S.%fZ')
+    # return the updated DataFrame
+    return(df)
